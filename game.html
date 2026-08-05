@@ -1,0 +1,2022 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Blob Game</title>
+  <style>
+    * { margin: 0; padding: 0; }
+    body { overflow: hidden; background: #bfe3ff; }
+    canvas { display: block; }
+    #hud {
+      position: absolute;
+      top: 16px;
+      left: 16px;
+      color: white;
+      font: bold 14px/1.8 sans-serif;
+      text-shadow: 1px 1px 3px #000;
+      pointer-events: none;
+    }
+    #overlay {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: rgba(0,0,0,0.5);
+      color: white;
+      font: bold 24px sans-serif;
+      cursor: pointer;
+    }
+    #winMsg { transition: opacity 1s ease; opacity: 1; }
+    #homeMsg { transition: opacity 1.2s ease; opacity: 0; }
+    #zoingText {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font: 900 100px sans-serif;
+      color: #ff2fa0;
+      text-shadow: 0 0 20px #fff, 4px 4px 0 #000;
+      letter-spacing: 2px;
+      pointer-events: none;
+      transform: scale(0) rotate(-8deg);
+      opacity: 0;
+      transition: transform 0.45s cubic-bezier(.34,1.56,.64,1), opacity 0.25s ease;
+    }
+    #zoingText.show { transform: scale(1) rotate(-8deg); opacity: 1; }
+    #deathFlash {
+      position: absolute;
+      inset: 0;
+      background: radial-gradient(circle, rgba(154,255,77,0.65), rgba(255,40,40,0.4) 70%);
+      opacity: 0;
+      pointer-events: none;
+    }
+    #musicBtn {
+      position: absolute;
+      top: 16px;
+      right: 16px;
+      z-index: 5;
+      width: 34px;
+      height: 34px;
+      border-radius: 50%;
+      border: none;
+      background: rgba(0,0,0,0.35);
+      color: white;
+      font-size: 16px;
+      cursor: pointer;
+      pointer-events: auto;
+    }
+    #musicBtn:hover { background: rgba(0,0,0,0.55); }
+  </style>
+</head>
+<body>
+<div id="hud" style="display:none;">
+  WASD / Arrow Keys — move &nbsp;|&nbsp; SPACE — jump &nbsp;|&nbsp; ESC — release mouse
+</div>
+<button id="musicBtn" title="Toggle music">🔊</button>
+<div id="overlay">Click to play</div>
+<div id="deathFlash"></div>
+<div id="winMsg" style="display:none;position:absolute;inset:0;align-items:center;justify-content:center;flex-direction:column;pointer-events:none;">
+  <div style="font:900 72px sans-serif;color:#FFD700;text-shadow:0 0 30px #ff8800,0 4px 0 #000;letter-spacing:4px;">YOU WIN!</div>
+  <div style="font:bold 22px sans-serif;color:white;text-shadow:1px 1px 4px #000;margin-top:12px;">The blob has been crowned!</div>
+</div>
+<div id="homeMsg" style="display:none;position:absolute;left:0;right:0;bottom:56px;text-align:center;color:white;font:bold 22px sans-serif;text-shadow:1px 1px 4px #000;pointer-events:none;">Home at last. 🐾</div>
+<div id="zoingText">ZOING!</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+
+/* ── scene ── */
+const scene = new THREE.Scene();
+const SKY_TOP    = 0x1e5fae;
+const SKY_BOTTOM = 0xbfe3ff;
+scene.fog = new THREE.FogExp2(SKY_BOTTOM, 0.009);
+
+const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.1, 300);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 0.6;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+document.body.appendChild(renderer.domElement);
+
+/* ── image-based lighting (reflections on glossy materials) ── */
+const pmrem = new THREE.PMREMGenerator(renderer);
+scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+
+/* ── sky dome (gradient + sun glow) ── */
+const sun = new THREE.DirectionalLight(0xfffaee, 0.65);
+sun.position.set(15, 30, 10);
+
+const skyMat = new THREE.ShaderMaterial({
+  uniforms: {
+    topColor:    { value: new THREE.Color(SKY_TOP) },
+    bottomColor: { value: new THREE.Color(SKY_BOTTOM) },
+    sunDir:      { value: sun.position.clone().normalize() },
+  },
+  vertexShader: `
+    varying vec3 vPos;
+    void main() {
+      vPos = (modelMatrix * vec4(position, 1.0)).xyz;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: `
+    uniform vec3 topColor;
+    uniform vec3 bottomColor;
+    uniform vec3 sunDir;
+    varying vec3 vPos;
+    void main() {
+      float h = normalize(vPos).y;
+      vec3 col = mix(bottomColor, topColor, clamp(pow(max(h, 0.0), 0.55), 0.0, 1.0));
+      float sunAmt = pow(max(dot(normalize(vPos), normalize(sunDir)), 0.0), 380.0);
+      float haze   = pow(max(dot(normalize(vPos), normalize(sunDir)), 0.0), 8.0);
+      col += vec3(1.0, 0.96, 0.8) * sunAmt * 0.7;
+      col += vec3(1.0, 0.9, 0.65) * haze * 0.05;
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `,
+  side: THREE.BackSide,
+  depthWrite: false,
+});
+scene.add(new THREE.Mesh(new THREE.SphereGeometry(250, 32, 16), skyMat));
+
+/* ── lighting ── */
+scene.add(new THREE.HemisphereLight(0xbfe3ff, 0x2b6b1f, 0.28));
+
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.camera.near = 1;
+sun.shadow.camera.far = 100;
+sun.shadow.camera.left = sun.shadow.camera.bottom = -40;
+sun.shadow.camera.right = sun.shadow.camera.top = 40;
+sun.shadow.bias = -0.0015;
+scene.add(sun);
+
+const fill = new THREE.DirectionalLight(0x88bbff, 0.1);
+fill.position.set(-12, 10, -20);
+scene.add(fill);
+
+/* ── post-processing (bloom for glowing acid/gold/gems) ── */
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+const bloomPass = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.18, 0.5, 0.92);
+composer.addPass(bloomPass);
+composer.addPass(new OutputPass());
+
+/* ── ground (acid) ── */
+const acidMat = new THREE.ShaderMaterial({
+  uniforms: { time: { value: 0 } },
+  vertexShader: `
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: `
+    uniform float time;
+    varying vec2 vUv;
+
+    float hash(vec2 p) {
+      return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+    }
+    float noise(vec2 p) {
+      vec2 i = floor(p); vec2 f = fract(p);
+      f = f * f * (3.0 - 2.0 * f);
+      return mix(mix(hash(i), hash(i+vec2(1,0)), f.x),
+                 mix(hash(i+vec2(0,1)), hash(i+vec2(1,1)), f.x), f.y);
+    }
+    float fbm(vec2 p) {
+      return noise(p)
+           + 0.5  * noise(p * 2.1 + vec2(1.3, 0.7))
+           + 0.25 * noise(p * 4.3 + vec2(0.5, 2.1));
+    }
+
+    void main() {
+      float pixels = 120.0;
+      vec2 uv = floor(vUv * pixels) / pixels * 18.0;
+      float n = fbm(uv + vec2(time * 0.18, time * 0.11));
+      n = n / 1.75;
+
+      /* bubble highlights — bright flecks that pop */
+      float bubble = smoothstep(0.72, 0.78, noise(uv * 3.0 + time * 0.6));
+
+      vec3 dark   = vec3(0.04, 0.22, 0.01);
+      vec3 mid    = vec3(0.18, 0.85, 0.02);
+      vec3 bright = vec3(0.75, 1.00, 0.05);
+      vec3 white  = vec3(0.90, 1.00, 0.70);
+
+      vec3 col = mix(dark, mid, smoothstep(0.2, 0.6, n));
+      col = mix(col, bright, smoothstep(0.55, 0.75, n));
+      col += white * bubble * 0.8;
+
+      /* pulsing glow */
+      col *= 1.0 + 0.12 * sin(time * 2.5 + n * 8.0);
+
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `,
+});
+
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(400, 400, 1, 1), acidMat);
+ground.rotation.x = -Math.PI / 2;
+scene.add(ground);
+
+/* ── grid lines ── */
+scene.add(new THREE.GridHelper(400, 80, 0x00ff33, 0x006614));
+
+/* ── blob ── */
+const blobGeo = new THREE.SphereGeometry(0.75, 48, 48);
+const blobMat = new THREE.MeshPhysicalMaterial({
+  color: 0x3399ff,
+  roughness: 0.2,
+  metalness: 0.0,
+  clearcoat: 1.0,
+  clearcoatRoughness: 0.12,
+  envMapIntensity: 1.3,
+  emissive: 0x0033aa,
+  emissiveIntensity: 0.12,
+});
+const blob = new THREE.Mesh(blobGeo, blobMat);
+blob.castShadow = true;
+blob.position.set(1.3, 14.75, -200.5); // starts calm, next to the cat, until "Click to play" begins the intro
+scene.add(blob);
+
+/* blob eyes */
+function makeEye(ox) {
+  const eye = new THREE.Mesh(
+    new THREE.SphereGeometry(0.12, 8, 8),
+    new THREE.MeshPhongMaterial({ color: 0xffffff })
+  );
+  eye.position.set(ox, 0.25, -0.62);
+  const pupil = new THREE.Mesh(
+    new THREE.SphereGeometry(0.07, 8, 8),
+    new THREE.MeshPhongMaterial({ color: 0x111111 })
+  );
+  pupil.position.z = 0.07;
+  eye.add(pupil);
+  blob.add(eye);
+}
+makeEye(-0.22);
+makeEye(0.22);
+
+/* ── crown (hidden until win) ── */
+const goldMat = new THREE.MeshPhysicalMaterial({
+  color: 0xFFD700, metalness: 1.0, roughness: 0.18,
+  clearcoat: 0.6, clearcoatRoughness: 0.1,
+  emissive: 0xAA6600, emissiveIntensity: 0.35,
+});
+const crown = new THREE.Group();
+
+// base band
+crown.add(new THREE.Mesh(new THREE.CylinderGeometry(0.40, 0.34, 0.18, 20), goldMat));
+
+// 5 points
+for (let i = 0; i < 5; i++) {
+  const a = (i / 5) * Math.PI * 2;
+  const pt = new THREE.Mesh(new THREE.ConeGeometry(0.10, 0.32, 8), goldMat);
+  pt.position.set(Math.sin(a) * 0.30, 0.24, Math.cos(a) * 0.30);
+  crown.add(pt);
+}
+
+// ruby gems between points
+const rubyMat = new THREE.MeshPhysicalMaterial({
+  color: 0xff1111, roughness: 0.05, metalness: 0.0,
+  transmission: 0.55, thickness: 0.3, ior: 1.77,
+  emissive: 0x660000, emissiveIntensity: 0.5,
+});
+for (let i = 0; i < 5; i++) {
+  const a = (i / 5) * Math.PI * 2 + Math.PI / 5;
+  const gem = new THREE.Mesh(new THREE.SphereGeometry(0.055, 8, 8), rubyMat);
+  gem.position.set(Math.sin(a) * 0.30, 0.06, Math.cos(a) * 0.30);
+  crown.add(gem);
+}
+
+crown.position.set(0, 4, 0); // starts high above blob
+crown.visible = false;
+blob.add(crown);
+
+let won   = false;
+let wonAt = 0;
+
+
+/* ── clouds ── */
+function addCloud(x, y, z) {
+  const g = new THREE.Group();
+  const mat = new THREE.MeshStandardMaterial({
+    color: 0xffffff, roughness: 1, metalness: 0,
+    transparent: true, opacity: 0.92,
+  });
+  const puffs = 5 + Math.floor(Math.random() * 3);
+  for (let i = 0; i < puffs; i++) {
+    const r = 0.8 + Math.random() * 0.8;
+    const p = new THREE.Mesh(new THREE.SphereGeometry(r, 8, 8), mat);
+    p.position.set((Math.random() - 0.5) * 3.2, Math.random() * 0.8, (Math.random() - 0.5) * 1.2);
+    g.add(p);
+  }
+  const scale = 0.8 + Math.random() * 0.9;
+  g.scale.setScalar(scale);
+  g.position.set(x, y, z);
+  scene.add(g);
+  return g;
+}
+const clouds = [];
+for (let i = 0; i < 12; i++) {
+  clouds.push(addCloud(
+    (Math.random() - 0.5) * 120,
+    14 + Math.random() * 6,
+    (Math.random() - 0.5) * 120
+  ));
+}
+
+/* ── platforms ── */
+// Each entry: [cx, cy_top, cz, half_width, half_depth]
+// Laid out as a snaking chain — each platform is reachable with a running jump.
+// Max height gain per step ~1.5, max horizontal gap ~4.5 (platform edges, not centers).
+const platformDefs = [
+  //  cx    cy    cz    hw   hd
+  [   4,  1.5,  -8,  1.5, 1.5],  //  1
+  [   8,  2.0, -15,  1.5, 1.5],  //  2
+  [  10,  2.5, -22,  1.5, 1.5],  //  3
+  [   6,  3.0, -30,  2.5, 2.5],  //  4  rest
+  [   1,  3.5, -38,  1.5, 1.5],  //  5
+  [  -5,  4.0, -45,  1.5, 1.5],  //  6
+  [  -9,  4.5, -52,  1.5, 1.5],  //  7
+  [ -11,  5.0, -60,  1.5, 1.5],  //  8
+  [  -8,  5.5, -68,  2.5, 2.5],  //  9  rest
+  [  -3,  6.0, -76,  1.5, 1.5],  // 10
+  [   3,  6.5, -83,  1.5, 1.5],  // 11
+  [   8,  7.0, -90,  1.5, 1.5],  // 12
+  [  10,  7.5, -98,  1.5, 1.5],  // 13
+  [   6,  8.0,-106,  2.5, 2.5],  // 14  rest
+  [   1,  8.5,-114,  1.5, 1.5],  // 15
+  [  -5,  9.0,-121,  1.5, 1.5],  // 16
+  [  -9,  9.5,-128,  1.2, 1.2],  // 17  small
+  [ -11, 10.0,-135,  1.2, 1.2],  // 18  small
+  [  -8, 10.5,-143,  2.5, 2.5],  // 19  rest
+  [  -3, 11.0,-151,  1.2, 1.2],  // 20
+  [   3, 11.5,-158,  1.2, 1.2],  // 21
+  [   8, 12.0,-165,  1.2, 1.2],  // 22
+  [   8, 12.5,-172,  1.5, 1.5],  // 23
+  [   4, 13.0,-179,  1.5, 1.5],  // 24
+  [   0, 14.0,-186,  3.0, 3.0],  // 25  FINISH
+];
+
+function makeNoiseTexture([r, g, b], variance, size = 128) {
+  const c = document.createElement('canvas');
+  c.width = c.height = size;
+  const ctx = c.getContext('2d');
+  const img = ctx.createImageData(size, size);
+  for (let i = 0; i < size * size; i++) {
+    const n = (Math.random() - 0.5) * variance;
+    img.data[i * 4]     = Math.min(255, Math.max(0, r + n));
+    img.data[i * 4 + 1] = Math.min(255, Math.max(0, g + n));
+    img.data[i * 4 + 2] = Math.min(255, Math.max(0, b + n));
+    img.data[i * 4 + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.repeat.set(3, 3);
+  return tex;
+}
+
+const PLAT_MAT_STONE  = new THREE.MeshStandardMaterial({
+  map: makeNoiseTexture([176, 144, 106], 28), roughness: 0.85, metalness: 0.04,
+});
+const PLAT_MAT_REST   = new THREE.MeshStandardMaterial({
+  map: makeNoiseTexture([154, 122, 90], 24), roughness: 0.8, metalness: 0.04,
+});
+const PLAT_MAT_FINISH = new THREE.MeshPhysicalMaterial({
+  color: 0xf5c842, metalness: 0.6, roughness: 0.28,
+  clearcoat: 0.4, emissive: 0xffaa00, emissiveIntensity: 0.55,
+});
+const PILLAR_MAT = new THREE.MeshStandardMaterial({ color: 0x888070, roughness: 0.9, metalness: 0.05 });
+
+const platforms = platformDefs.map(([cx, cy, cz, hw, hd], i) => {
+  const isFinish = i === platformDefs.length - 1;
+  const isRest   = hw >= 2.5 && !isFinish;
+  const height = 0.4;
+  const mesh = new THREE.Mesh(
+    new THREE.BoxGeometry(hw * 2, height, hd * 2),
+    isFinish ? PLAT_MAT_FINISH : isRest ? PLAT_MAT_REST : PLAT_MAT_STONE
+  );
+  mesh.position.set(cx, cy - height / 2, cz);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  scene.add(mesh);
+
+  // add a little pillar underneath for taller platforms
+  if (cy > 2) {
+    const pillar = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.2, 0.25, cy, 6),
+      PILLAR_MAT
+    );
+    pillar.position.set(cx, cy / 2, cz);
+    pillar.castShadow = true;
+    scene.add(pillar);
+  }
+
+  return { cx, cy, cz, hw, hd };
+});
+
+/* ── home (revealed behind the finish platform — the reward for winning) ── */
+const HOME_DOOR   = new THREE.Vector3(0, 14.75, -196);
+const HOME_INSIDE = new THREE.Vector3(1.3, 14.75, -200.5);
+const CAT_POS     = new THREE.Vector3(1.7, 14.18, -202.6);
+
+const homeFloor = new THREE.Mesh(
+  new THREE.BoxGeometry(8, 0.4, 20),
+  new THREE.MeshStandardMaterial({ map: makeNoiseTexture([176, 140, 96], 20), roughness: 0.9, metalness: 0.03 })
+);
+homeFloor.position.set(0, 14 - 0.2, -196);
+homeFloor.receiveShadow = true;
+scene.add(homeFloor);
+
+const wallMat = new THREE.MeshStandardMaterial({ color: 0xE8D9B5, roughness: 0.85, metalness: 0.02 });
+const roofMat = new THREE.MeshStandardMaterial({ color: 0xA6432B, roughness: 0.6, metalness: 0.05 });
+
+const backWall  = new THREE.Mesh(new THREE.BoxGeometry(8, 3.4, 0.3), wallMat);
+backWall.position.set(0, 14 + 1.7, -205.8);
+const leftWall  = new THREE.Mesh(new THREE.BoxGeometry(0.3, 3.4, 10), wallMat);
+leftWall.position.set(-4, 14 + 1.7, -201);
+const rightWall = new THREE.Mesh(new THREE.BoxGeometry(0.3, 3.4, 10), wallMat);
+rightWall.position.set(4, 14 + 1.7, -201);
+const roof = new THREE.Mesh(new THREE.ConeGeometry(6.8, 2.6, 4), roofMat);
+roof.rotation.y = Math.PI / 4;
+roof.position.set(0, 14 + 3.4 + 1.3, -201);
+[backWall, leftWall, rightWall, roof].forEach(m => {
+  m.castShadow = true;
+  m.receiveShadow = true;
+  scene.add(m);
+});
+
+/* ── front wall with a doorway ── */
+const DOOR_HALF_W = 0.7;
+const DOOR_H = 2.4;
+
+const frontLeftW  = 4 - DOOR_HALF_W;
+const frontLeft  = new THREE.Mesh(new THREE.BoxGeometry(frontLeftW, 3.4, 0.3), wallMat);
+frontLeft.position.set(-4 + frontLeftW / 2, 14 + 1.7, -196);
+const frontRight = new THREE.Mesh(new THREE.BoxGeometry(frontLeftW, 3.4, 0.3), wallMat);
+frontRight.position.set(4 - frontLeftW / 2, 14 + 1.7, -196);
+const frontLintel = new THREE.Mesh(new THREE.BoxGeometry(DOOR_HALF_W * 2, 3.4 - DOOR_H, 0.3), wallMat);
+frontLintel.position.set(0, 14 + DOOR_H + (3.4 - DOOR_H) / 2, -196);
+[frontLeft, frontRight, frontLintel].forEach(m => {
+  m.castShadow = true;
+  m.receiveShadow = true;
+  scene.add(m);
+});
+
+/* the door itself, hinged at the left edge of the doorway */
+const doorPivot = new THREE.Group();
+doorPivot.position.set(-DOOR_HALF_W, 14, -196);
+scene.add(doorPivot);
+
+const doorMat = new THREE.MeshStandardMaterial({ color: 0x5a3822, roughness: 0.7, metalness: 0.05 });
+const doorW = DOOR_HALF_W * 2 - 0.08;
+const door = new THREE.Mesh(new THREE.BoxGeometry(doorW, DOOR_H - 0.08, 0.08), doorMat);
+door.position.set(doorW / 2, (DOOR_H - 0.08) / 2, 0);
+door.castShadow = true;
+door.receiveShadow = true;
+doorPivot.add(door);
+
+const doorKnob = new THREE.Mesh(
+  new THREE.SphereGeometry(0.05, 8, 8),
+  new THREE.MeshStandardMaterial({ color: 0xd4af37, metalness: 0.8, roughness: 0.3 })
+);
+doorKnob.position.set(doorW - 0.14, 0.95, 0.07);
+doorPivot.add(doorKnob);
+
+/* ── front garden (between the finish platform and the front door) ── */
+const GZ_FRONT = -191.2, GZ_BACK = -195.6;
+
+const gardenPath = new THREE.Mesh(
+  new THREE.BoxGeometry(1.3, 0.06, GZ_FRONT - GZ_BACK),
+  new THREE.MeshStandardMaterial({ map: makeNoiseTexture([196, 188, 170], 16), roughness: 0.85 })
+);
+gardenPath.position.set(0, 14 + 0.03, (GZ_FRONT + GZ_BACK) / 2);
+gardenPath.receiveShadow = true;
+scene.add(gardenPath);
+
+const soilMat = new THREE.MeshStandardMaterial({ map: makeNoiseTexture([62, 44, 30], 22), roughness: 0.95 });
+const bedGeo  = new THREE.BoxGeometry(2.4, 0.12, GZ_FRONT - GZ_BACK);
+const bedLeft  = new THREE.Mesh(bedGeo, soilMat);
+bedLeft.position.set(-2.3, 14 + 0.06, (GZ_FRONT + GZ_BACK) / 2);
+const bedRight = new THREE.Mesh(bedGeo, soilMat);
+bedRight.position.set(2.3, 14 + 0.06, (GZ_FRONT + GZ_BACK) / 2);
+[bedLeft, bedRight].forEach(m => { m.receiveShadow = true; scene.add(m); });
+
+const FLOWER_COLORS  = [0xff5577, 0xffd23f, 0xff8c42, 0xc06fe0, 0xffffff, 0x5aa9ff];
+const flowerStemMat  = new THREE.MeshStandardMaterial({ color: 0x3a8f3f, roughness: 0.8 });
+function addFlower(x, z, baseY = 14.12) {
+  const stemH = 0.12 + Math.random() * 0.08;
+  const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.015, stemH, 5), flowerStemMat);
+  stem.position.set(x, baseY + stemH / 2, z);
+  scene.add(stem);
+  const color = FLOWER_COLORS[Math.floor(Math.random() * FLOWER_COLORS.length)];
+  const bloom = new THREE.Mesh(
+    Math.random() < 0.4 ? new THREE.ConeGeometry(0.055, 0.09, 6) : new THREE.SphereGeometry(0.055, 8, 8),
+    new THREE.MeshStandardMaterial({ color, roughness: 0.55 })
+  );
+  bloom.position.set(x, baseY + stemH + 0.03, z);
+  scene.add(bloom);
+}
+[bedLeft, bedRight].forEach(bed => {
+  for (let i = 0; i < 12; i++) {
+    addFlower(
+      bed.position.x + (Math.random() - 0.5) * 2.0,
+      bed.position.z + (Math.random() - 0.5) * (GZ_FRONT - GZ_BACK - 0.4)
+    );
+  }
+});
+
+const bushMat = new THREE.MeshStandardMaterial({ color: 0x2f7a34, roughness: 0.85 });
+function addBush(x, z) {
+  const g = new THREE.Group();
+  for (let i = 0; i < 6; i++) {
+    const r = 0.22 + Math.random() * 0.16;
+    const p = new THREE.Mesh(new THREE.SphereGeometry(r, 8, 8), bushMat);
+    p.position.set((Math.random() - 0.5) * 0.55, 0.25 + Math.random() * 0.35, (Math.random() - 0.5) * 0.55);
+    p.castShadow = true;
+    g.add(p);
+  }
+  g.position.set(x, 14, z);
+  scene.add(g);
+}
+addBush(-1.5, -195.3);
+addBush(1.5, -195.3);
+
+/* dense grass tufts confined to the two dirt beds (instanced — this is
+   ~1000x denser than the first pass, so individual meshes would mean
+   hundreds of thousands of draw calls; InstancedMesh keeps it to two) */
+const grassMatA = new THREE.MeshStandardMaterial({ color: 0x4caf3f, roughness: 0.9 });
+const grassMatB = new THREE.MeshStandardMaterial({ color: 0x3f9a35, roughness: 0.9 });
+const bladeGeo = new THREE.ConeGeometry(0.015, 1, 4);
+bladeGeo.translate(0, 0.5, 0); // pivot at the base so scale.y controls height cleanly
+
+const grassBlades = [];
+function addGrassTuft(x, z) {
+  const blades = 4 + Math.floor(Math.random() * 3);
+  for (let i = 0; i < blades; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const lean = 0.15 + Math.random() * 0.2;
+    grassBlades.push({
+      x: x + Math.cos(a) * 0.05,
+      z: z + Math.sin(a) * 0.05,
+      h: 0.14 + Math.random() * 0.14,
+      rx: Math.sin(a) * lean,
+      rz: Math.cos(a) * lean,
+    });
+  }
+}
+const GRASS_BEDS = [bedLeft.position.x, bedRight.position.x];
+for (let i = 0; i < 90000; i++) {
+  const bedCx = GRASS_BEDS[i % 2];
+  const gx = bedCx + (Math.random() - 0.5) * 2.3;
+  const gz = GZ_BACK + Math.random() * (GZ_FRONT - GZ_BACK);
+  addGrassTuft(gx, gz);
+}
+
+const grassA = new THREE.InstancedMesh(bladeGeo, grassMatA, Math.ceil(grassBlades.length / 2) + 1);
+const grassB = new THREE.InstancedMesh(bladeGeo, grassMatB, Math.ceil(grassBlades.length / 2) + 1);
+const grassDummy = new THREE.Object3D();
+let grassAIdx = 0, grassBIdx = 0;
+grassBlades.forEach(g => {
+  grassDummy.position.set(g.x, 14, g.z);
+  grassDummy.rotation.set(g.rx, 0, g.rz);
+  grassDummy.scale.set(1, g.h, 1);
+  grassDummy.updateMatrix();
+  if (Math.random() < 0.5) grassA.setMatrixAt(grassAIdx++, grassDummy.matrix);
+  else grassB.setMatrixAt(grassBIdx++, grassDummy.matrix);
+});
+grassA.count = grassAIdx;
+grassB.count = grassBIdx;
+grassA.instanceMatrix.needsUpdate = true;
+grassB.instanceMatrix.needsUpdate = true;
+scene.add(grassA, grassB);
+
+/* ── little picket fence around the garden, with a gap at the path ── */
+const fenceMat = new THREE.MeshStandardMaterial({ color: 0xf2ead9, roughness: 0.75 });
+const FENCE_POST_H = 0.5;
+const fencePostGeo = new THREE.BoxGeometry(0.06, FENCE_POST_H, 0.06);
+
+function fencePost(x, z) {
+  const post = new THREE.Mesh(fencePostGeo, fenceMat);
+  post.position.set(x, 14 + FENCE_POST_H / 2, z);
+  post.castShadow = true;
+  post.receiveShadow = true;
+  scene.add(post);
+}
+function fenceRunZ(x, z1, z2) {
+  const len = Math.abs(z2 - z1);
+  const count = Math.max(2, Math.round(len / 0.42));
+  for (let i = 0; i <= count; i++) fencePost(x, z1 + (z2 - z1) * (i / count));
+  [0.22, 0.4].forEach(dy => {
+    const rail = new THREE.Mesh(new THREE.BoxGeometry(0.045, 0.045, len), fenceMat);
+    rail.position.set(x, 14 + dy, (z1 + z2) / 2);
+    rail.castShadow = true;
+    scene.add(rail);
+  });
+}
+function fenceRunX(z, x1, x2) {
+  const len = Math.abs(x2 - x1);
+  const count = Math.max(2, Math.round(len / 0.42));
+  for (let i = 0; i <= count; i++) fencePost(x1 + (x2 - x1) * (i / count), z);
+  [0.22, 0.4].forEach(dy => {
+    const rail = new THREE.Mesh(new THREE.BoxGeometry(len, 0.045, 0.045), fenceMat);
+    rail.position.set((x1 + x2) / 2, 14 + dy, z);
+    rail.castShadow = true;
+    scene.add(rail);
+  });
+}
+
+const FENCE_LEFT_X  = -3.85;
+const FENCE_RIGHT_X = 3.85;
+const FENCE_BACK_Z  = -195.9; // meets the house corners
+const FENCE_FRONT_Z = -190.6; // near the finish platform edge
+const GATE_HALF      = 0.75;  // gap for the garden path
+
+fenceRunZ(FENCE_LEFT_X, FENCE_FRONT_Z, FENCE_BACK_Z);
+fenceRunZ(FENCE_RIGHT_X, FENCE_FRONT_Z, FENCE_BACK_Z);
+fenceRunX(FENCE_FRONT_Z, FENCE_LEFT_X, -GATE_HALF);
+fenceRunX(FENCE_FRONT_Z, GATE_HALF, FENCE_RIGHT_X);
+
+/* ── mailbox by the garden gate ── */
+const MAILBOX_X = GATE_HALF + 0.35;
+const MAILBOX_Z = FENCE_FRONT_Z + 0.15;
+
+const mailboxWoodMat = new THREE.MeshStandardMaterial({ color: 0x6b4423, roughness: 0.8 });
+const mailboxPost = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.85, 0.08), mailboxWoodMat);
+mailboxPost.position.set(MAILBOX_X, 14 + 0.425, MAILBOX_Z);
+mailboxPost.castShadow = true;
+mailboxPost.receiveShadow = true;
+scene.add(mailboxPost);
+
+const mailboxMetalMat = new THREE.MeshStandardMaterial({ color: 0x3a6b3f, roughness: 0.45, metalness: 0.35 });
+const mailboxBody = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.22, 0.36), mailboxMetalMat);
+mailboxBody.position.set(MAILBOX_X, 14 + 0.85 + 0.11, MAILBOX_Z);
+mailboxBody.castShadow = true;
+mailboxBody.receiveShadow = true;
+scene.add(mailboxBody);
+
+const mailboxLid = new THREE.Mesh(new THREE.BoxGeometry(0.25, 0.03, 0.1), mailboxMetalMat);
+mailboxLid.position.set(MAILBOX_X, 14 + 0.85 + 0.22, MAILBOX_Z - 0.13);
+mailboxLid.rotation.x = -0.35;
+mailboxLid.castShadow = true;
+scene.add(mailboxLid);
+
+const mailboxFlagMat = new THREE.MeshStandardMaterial({ color: 0xcc2222, roughness: 0.5 });
+const mailboxFlagPole = new THREE.Mesh(new THREE.CylinderGeometry(0.008, 0.008, 0.16, 6), mailboxWoodMat);
+mailboxFlagPole.position.set(MAILBOX_X + 0.13, 14 + 0.85 + 0.16, MAILBOX_Z);
+scene.add(mailboxFlagPole);
+const mailboxFlag = new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.08, 0.1), mailboxFlagMat);
+mailboxFlag.position.set(MAILBOX_X + 0.13, 14 + 0.85 + 0.2, MAILBOX_Z + 0.05);
+scene.add(mailboxFlag);
+
+// a little patch of flowers growing around the mailbox post
+for (let i = 0; i < 8; i++) {
+  const ang = Math.random() * Math.PI * 2;
+  const rad = 0.16 + Math.random() * 0.22;
+  addFlower(MAILBOX_X + Math.cos(ang) * rad, MAILBOX_Z + Math.sin(ang) * rad, 14);
+}
+
+const homeLight = new THREE.PointLight(0xffcc88, 2.5, 14, 2);
+homeLight.position.set(0.5, 15.6, -202);
+scene.add(homeLight);
+
+const rug = new THREE.Mesh(
+  new THREE.CircleGeometry(1.6, 24),
+  new THREE.MeshStandardMaterial({ color: 0xcc5544, roughness: 0.9 })
+);
+rug.rotation.x = -Math.PI / 2;
+rug.position.set(1.6, 14.01, -202.5);
+scene.add(rug);
+
+/* ── bed (against the left wall) ── */
+const bedWoodMat = new THREE.MeshStandardMaterial({
+  map: makeNoiseTexture([106, 70, 44], 24), roughness: 0.75, metalness: 0.04,
+});
+const bedFrame = new THREE.Mesh(new THREE.BoxGeometry(1.6, 0.4, 2.4), bedWoodMat);
+bedFrame.position.set(-2.9, 14 + 0.2, -203.5);
+const bedLegGeo = new THREE.CylinderGeometry(0.08, 0.08, 0.35, 6);
+[[-0.7, -1.1], [0.7, -1.1], [-0.7, 1.1], [0.7, 1.1]].forEach(([ox, oz]) => {
+  const leg = new THREE.Mesh(bedLegGeo, bedWoodMat);
+  leg.position.set(-2.9 + ox, 14 + 0.02 + 0.175, -203.5 + oz);
+  leg.castShadow = true;
+  scene.add(leg);
+});
+
+// headboard standing up at the head end, behind the pillows (against the back wall)
+const headboard = new THREE.Mesh(new THREE.BoxGeometry(1.6, 1.0, 0.1), bedWoodMat);
+headboard.position.set(-2.9, 14 + 0.4 + 0.5, -204.7);
+const headboardTrim = new THREE.Mesh(new THREE.BoxGeometry(1.7, 0.08, 0.12), bedWoodMat);
+headboardTrim.position.set(-2.9, 14 + 0.4 + 0.96, -204.7);
+
+const mattress = new THREE.Mesh(
+  new THREE.BoxGeometry(1.45, 0.3, 2.25),
+  new THREE.MeshStandardMaterial({ color: 0xf5efe0, roughness: 0.95 })
+);
+mattress.position.set(-2.9, 14 + 0.4 + 0.15, -203.5);
+
+const blanketMat = new THREE.MeshStandardMaterial({ color: 0x4a77c4, roughness: 0.85 });
+const blanket = new THREE.Mesh(new THREE.BoxGeometry(1.45, 0.1, 1.55), blanketMat);
+blanket.position.set(-2.9, 14 + 0.4 + 0.32, -203.05);
+const blanketTrim = new THREE.Mesh(
+  new THREE.BoxGeometry(1.47, 0.05, 0.14),
+  new THREE.MeshStandardMaterial({ color: 0xe8c96a, roughness: 0.8 })
+);
+blanketTrim.position.set(-2.9, 14 + 0.4 + 0.38, -203.8);
+
+// two soft rounded pillows instead of one flat box
+const pillowMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.85 });
+[-0.35, 0.35].forEach(ox => {
+  const pillow = new THREE.Mesh(new THREE.SphereGeometry(0.26, 12, 10), pillowMat);
+  pillow.scale.set(1, 0.55, 0.68);
+  pillow.position.set(-2.9 + ox, 14 + 0.4 + 0.3 + 0.14, -204.4);
+  pillow.castShadow = true;
+  pillow.receiveShadow = true;
+  scene.add(pillow);
+});
+
+// rolled throw blanket at the foot of the bed (now facing into the room)
+const throwRoll = new THREE.Mesh(
+  new THREE.CylinderGeometry(0.11, 0.11, 1.45, 12),
+  new THREE.MeshStandardMaterial({ color: 0xc06a3a, roughness: 0.85 })
+);
+throwRoll.rotation.z = Math.PI / 2;
+throwRoll.position.set(-2.9, 14 + 0.4 + 0.3 + 0.11, -202.45);
+
+[bedFrame, headboard, headboardTrim, mattress, blanket, blanketTrim, throwRoll].forEach(m => {
+  m.castShadow = true;
+  m.receiveShadow = true;
+  scene.add(m);
+});
+
+/* ── bookshelf (against the right wall) ── */
+const shelfMat = new THREE.MeshStandardMaterial({ color: 0x6b4423, roughness: 0.8, metalness: 0.03 });
+const bookshelf = new THREE.Mesh(new THREE.BoxGeometry(0.35, 3.0, 2.3), shelfMat);
+bookshelf.position.set(3.78, 14 + 1.5, -198.8);
+bookshelf.castShadow = true;
+bookshelf.receiveShadow = true;
+scene.add(bookshelf);
+
+const shelfBoardGeo = new THREE.BoxGeometry(0.3, 0.05, 2.2);
+[0.35, 1.1, 1.85, 2.6].forEach(dy => {
+  const board = new THREE.Mesh(shelfBoardGeo, shelfMat);
+  board.position.set(3.7, 14 + dy, -198.8);
+  board.castShadow = true;
+  board.receiveShadow = true;
+  scene.add(board);
+});
+
+const BOOK_COLORS = [0xc0392b, 0x2e6da4, 0x2e9e5b, 0xd4a017, 0x7d3c98, 0xcc6f2c];
+[0.35, 1.1, 1.85].forEach(shelfY => {
+  let z = -199.75;
+  const bookCount = 5 + Math.floor(Math.random() * 3);
+  for (let i = 0; i < bookCount && z < -197.9; i++) {
+    const w = 0.06 + Math.random() * 0.05;
+    const h = 0.45 + Math.random() * 0.2;
+    const book = new THREE.Mesh(
+      new THREE.BoxGeometry(0.22, h, w),
+      new THREE.MeshStandardMaterial({ color: BOOK_COLORS[i % BOOK_COLORS.length], roughness: 0.7 })
+    );
+    book.position.set(3.65, 14 + shelfY + 0.05 + h / 2, z);
+    book.rotation.y = (Math.random() - 0.5) * 0.08;
+    book.castShadow = true;
+    scene.add(book);
+    z += w + 0.02;
+  }
+});
+
+/* ── fireplace (against the back wall) ── */
+const FIRE_X = -0.6, FIRE_Z = -205.55;
+
+const fireplaceMat = new THREE.MeshStandardMaterial({
+  map: makeNoiseTexture([120, 108, 100], 30), roughness: 0.9, metalness: 0.05,
+});
+const fireplaceBase = new THREE.Mesh(new THREE.BoxGeometry(1.9, 2.2, 0.5), fireplaceMat);
+fireplaceBase.position.set(FIRE_X, 14 + 1.1, FIRE_Z);
+const mantel = new THREE.Mesh(new THREE.BoxGeometry(2.2, 0.14, 0.65), fireplaceMat);
+mantel.position.set(FIRE_X, 14 + 1.55, FIRE_Z + 0.08);
+const firebox = new THREE.Mesh(
+  new THREE.BoxGeometry(1.05, 1.05, 0.3),
+  new THREE.MeshStandardMaterial({ color: 0x1a1210, roughness: 1 })
+);
+firebox.position.set(FIRE_X, 14 + 0.65, FIRE_Z + 0.08);
+[fireplaceBase, mantel, firebox].forEach(m => {
+  m.castShadow = true;
+  m.receiveShadow = true;
+  scene.add(m);
+});
+
+const logMat = new THREE.MeshStandardMaterial({ color: 0x4a2f1c, roughness: 0.9 });
+const logGeo = new THREE.CylinderGeometry(0.07, 0.08, 0.55, 6);
+[[-0.15, 0.35], [0.15, -0.35]].forEach(([ox, rot]) => {
+  const log = new THREE.Mesh(logGeo, logMat);
+  log.rotation.z = Math.PI / 2 + rot;
+  log.position.set(FIRE_X + ox, 14 + 0.25, FIRE_Z + 0.12);
+  log.castShadow = true;
+  scene.add(log);
+});
+
+const flameOuter = new THREE.Mesh(
+  new THREE.ConeGeometry(0.22, 0.55, 8),
+  new THREE.MeshBasicMaterial({ color: 0xff7a1a, transparent: true, opacity: 0.75 })
+);
+flameOuter.position.set(FIRE_X, 14 + 0.42, FIRE_Z + 0.12);
+const flameCore = new THREE.Mesh(
+  new THREE.ConeGeometry(0.13, 0.38, 8),
+  new THREE.MeshBasicMaterial({ color: 0xffe27a, transparent: true, opacity: 0.95 })
+);
+flameCore.position.set(FIRE_X, 14 + 0.4, FIRE_Z + 0.15);
+scene.add(flameOuter, flameCore);
+
+const fireLight = new THREE.PointLight(0xff9944, 3.2, 8, 2);
+fireLight.position.set(FIRE_X, 14 + 0.6, FIRE_Z + 0.4);
+scene.add(fireLight);
+
+function updateFireplace(time) {
+  const flick = Math.sin(time * 14) * 0.15 + Math.sin(time * 7.3) * 0.08;
+  flameCore.scale.set(1 + flick * 0.6, 1 + Math.sin(time * 11) * 0.2, 1 + flick * 0.6);
+  flameOuter.scale.set(1 + Math.sin(time * 9) * 0.12, 1 + Math.sin(time * 13) * 0.18, 1 + Math.sin(time * 9) * 0.12);
+  fireLight.intensity = 2.8 + Math.sin(time * 20) * 0.5 + Math.sin(time * 7) * 0.4;
+}
+
+// exterior chimney stack, built up the back wall
+const chimney = new THREE.Mesh(
+  new THREE.BoxGeometry(0.7, 6.5, 0.7),
+  new THREE.MeshStandardMaterial({ map: makeNoiseTexture([140, 90, 70], 25), roughness: 0.85 })
+);
+chimney.position.set(FIRE_X, 14 + 3.25, -206.3);
+chimney.castShadow = true;
+chimney.receiveShadow = true;
+scene.add(chimney);
+
+/* ── cat bed (far right corner) ── */
+const CAT_BED_X = 3.15, CAT_BED_Z = -204.3;
+
+const catBedRim = new THREE.Mesh(
+  new THREE.TorusGeometry(0.32, 0.1, 10, 20),
+  new THREE.MeshStandardMaterial({ color: 0xc97fb0, roughness: 0.85 })
+);
+catBedRim.rotation.x = Math.PI / 2;
+catBedRim.position.set(CAT_BED_X, 14 + 0.1, CAT_BED_Z);
+catBedRim.castShadow = true;
+catBedRim.receiveShadow = true;
+scene.add(catBedRim);
+
+const catBedCushion = new THREE.Mesh(
+  new THREE.CylinderGeometry(0.3, 0.3, 0.08, 20),
+  new THREE.MeshStandardMaterial({ color: 0xf2d9e8, roughness: 0.9 })
+);
+catBedCushion.position.set(CAT_BED_X, 14 + 0.06, CAT_BED_Z);
+catBedCushion.receiveShadow = true;
+scene.add(catBedCushion);
+
+// a little toy ball beside it
+const catToy = new THREE.Mesh(
+  new THREE.SphereGeometry(0.06, 10, 10),
+  new THREE.MeshStandardMaterial({ color: 0xdd4444, roughness: 0.5 })
+);
+catToy.position.set(CAT_BED_X + 0.45, 14 + 0.06, CAT_BED_Z + 0.15);
+catToy.castShadow = true;
+scene.add(catToy);
+
+/* ── cat ── */
+const cat = new THREE.Group();
+const catFur     = new THREE.MeshStandardMaterial({ color: 0xE8974A, roughness: 0.75 });
+const catFurDark = new THREE.MeshStandardMaterial({ color: 0x8a5a28, roughness: 0.75 });
+
+const catBody = new THREE.Mesh(new THREE.SphereGeometry(0.34, 16, 16), catFur);
+catBody.scale.set(1, 0.85, 1.3);
+catBody.position.y = 0.34;
+cat.add(catBody);
+
+const catHead = new THREE.Mesh(new THREE.SphereGeometry(0.22, 16, 16), catFur);
+catHead.position.set(0, 0.58, 0.28);
+cat.add(catHead);
+
+const catEars = [];
+function catEar(ox) {
+  const ear = new THREE.Mesh(new THREE.ConeGeometry(0.08, 0.16, 8), catFurDark);
+  ear.position.set(ox, 0.74, 0.28);
+  ear.rotation.x = -0.2;
+  cat.add(ear);
+  catEars.push(ear);
+}
+catEar(-0.13); catEar(0.13);
+
+function catEye(ox) {
+  const eye = new THREE.Mesh(new THREE.SphereGeometry(0.035, 8, 8), new THREE.MeshStandardMaterial({ color: 0x222222 }));
+  eye.position.set(ox, 0.6, 0.47);
+  cat.add(eye);
+}
+catEye(-0.09); catEye(0.09);
+
+// a little tear, hidden until the sad moment in the opening cutscene
+const catTear = new THREE.Mesh(
+  new THREE.SphereGeometry(0.025, 8, 8),
+  new THREE.MeshStandardMaterial({ color: 0x66ccff, transparent: true, opacity: 0.9, roughness: 0.2 })
+);
+catTear.position.set(0.09, 0.57, 0.47);
+catTear.visible = false;
+cat.add(catTear);
+
+const catTail = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.05, 0.55, 8), catFurDark);
+catTail.geometry.translate(0, 0.275, 0); // pivot at base so it swings naturally
+catTail.position.set(0, 0.36, -0.4);
+catTail.rotation.x = -0.9;
+cat.add(catTail);
+
+cat.rotation.y = 0; // facing away from the door, back to the approaching blob
+cat.position.copy(CAT_POS);
+cat.castShadow = true;
+scene.add(cat);
+
+function updateCatTail(time, speed, droop = 0) {
+  catTail.rotation.x = THREE.MathUtils.lerp(-0.9, -0.25, droop);
+  catTail.rotation.z = Math.sin(time * speed) * 0.35 * (1 - droop * 0.7);
+}
+function updateCatEars(droop) {
+  catEars.forEach(ear => { ear.rotation.x = THREE.MathUtils.lerp(-0.2, -1.4, droop); });
+}
+
+/* ── petting hearts ── */
+function makeHeartTexture() {
+  const c = document.createElement('canvas');
+  c.width = c.height = 32;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#ff5f8a';
+  ctx.beginPath();
+  ctx.moveTo(16, 27);
+  ctx.bezierCurveTo(2, 16, 4, 4, 16, 11);
+  ctx.bezierCurveTo(28, 4, 30, 16, 16, 27);
+  ctx.closePath();
+  ctx.fill();
+  return new THREE.CanvasTexture(c);
+}
+const HEART_TEX = makeHeartTexture();
+const HEART_COUNT = 24;
+const heartGeo = new THREE.BufferGeometry();
+const heartPos = new Float32Array(HEART_COUNT * 3);
+const heartAge = new Float32Array(HEART_COUNT).fill(999);
+heartGeo.setAttribute('position', new THREE.BufferAttribute(heartPos, 3));
+const hearts = new THREE.Points(heartGeo, new THREE.PointsMaterial({
+  size: 0.3, map: HEART_TEX, transparent: true, depthWrite: false, sizeAttenuation: true,
+}));
+hearts.visible = false;
+scene.add(hearts);
+let heartSpawnTimer = 0;
+
+function updateHearts(dt, active, origin, time) {
+  const pos = heartGeo.attributes.position.array;
+  if (active) {
+    heartSpawnTimer -= dt;
+    if (heartSpawnTimer <= 0) {
+      heartSpawnTimer = 0.35;
+      let idx = 0, oldest = -1;
+      for (let i = 0; i < HEART_COUNT; i++) if (heartAge[i] > oldest) { oldest = heartAge[i]; idx = i; }
+      heartAge[idx] = 0;
+      pos[idx * 3]     = origin.x + (Math.random() - 0.5) * 0.3;
+      pos[idx * 3 + 1] = origin.y + 0.4;
+      pos[idx * 3 + 2] = origin.z + (Math.random() - 0.5) * 0.3;
+    }
+  }
+  let anyAlive = false;
+  for (let i = 0; i < HEART_COUNT; i++) {
+    if (heartAge[i] < 1.6) {
+      heartAge[i] += dt;
+      pos[i * 3 + 1] += dt * 0.5;
+      pos[i * 3] += Math.sin(time * 3 + i) * 0.003;
+      anyAlive = true;
+    }
+  }
+  hearts.visible = anyAlive;
+  heartGeo.attributes.position.needsUpdate = true;
+}
+
+/* ── blob contact shadow (fake AO for grounding) ── */
+function makeShadowTexture() {
+  const c = document.createElement('canvas');
+  c.width = c.height = 128;
+  const ctx = c.getContext('2d');
+  const grad = ctx.createRadialGradient(64, 64, 0, 64, 64, 64);
+  grad.addColorStop(0, 'rgba(0,0,0,0.45)');
+  grad.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 128, 128);
+  return new THREE.CanvasTexture(c);
+}
+const blobShadow = new THREE.Mesh(
+  new THREE.PlaneGeometry(1.6, 1.6),
+  new THREE.MeshBasicMaterial({ map: makeShadowTexture(), transparent: true, depthWrite: false })
+);
+blobShadow.rotation.x = -Math.PI / 2;
+scene.add(blobShadow);
+
+function groundYBelow(x, z) {
+  let best = 0;
+  for (const p of platforms) {
+    if (Math.abs(x - p.cx) < p.hw && Math.abs(z - p.cz) < p.hd && p.cy > best) best = p.cy;
+  }
+  return best;
+}
+
+/* ── atmospheric dust particles ── */
+function makeDotTexture() {
+  const c = document.createElement('canvas');
+  c.width = c.height = 32;
+  const ctx = c.getContext('2d');
+  const grad = ctx.createRadialGradient(16, 16, 0, 16, 16, 16);
+  grad.addColorStop(0, 'rgba(255,255,255,1)');
+  grad.addColorStop(1, 'rgba(255,255,255,0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 32, 32);
+  return new THREE.CanvasTexture(c);
+}
+const DOT_TEX = makeDotTexture();
+
+const DUST_COUNT = 260;
+const dustGeo = new THREE.BufferGeometry();
+const dustPos = new Float32Array(DUST_COUNT * 3);
+for (let i = 0; i < DUST_COUNT; i++) {
+  dustPos[i * 3]     = (Math.random() - 0.5) * 100;
+  dustPos[i * 3 + 1] = Math.random() * 20;
+  dustPos[i * 3 + 2] = -Math.random() * 200 + 20;
+}
+dustGeo.setAttribute('position', new THREE.BufferAttribute(dustPos, 3));
+const dust = new THREE.Points(dustGeo, new THREE.PointsMaterial({
+  size: 0.18, map: DOT_TEX, transparent: true, opacity: 0.5,
+  color: 0xfff6d8, blending: THREE.AdditiveBlending, depthWrite: false,
+  sizeAttenuation: true,
+}));
+scene.add(dust);
+
+/* ── win confetti burst ── */
+const CONFETTI_COUNT = 140;
+const confettiGeo = new THREE.BufferGeometry();
+const confettiPos = new Float32Array(CONFETTI_COUNT * 3);
+const confettiVel = [];
+const confettiCol = new Float32Array(CONFETTI_COUNT * 3);
+const CONFETTI_COLORS = [0xffd700, 0xff3355, 0x33aaff, 0x33ff77, 0xffffff];
+for (let i = 0; i < CONFETTI_COUNT; i++) {
+  confettiPos[i * 3] = confettiPos[i * 3 + 1] = confettiPos[i * 3 + 2] = 0;
+  confettiVel.push(new THREE.Vector3(
+    (Math.random() - 0.5) * 6,
+    Math.random() * 6 + 3,
+    (Math.random() - 0.5) * 6
+  ));
+  const col = new THREE.Color(CONFETTI_COLORS[i % CONFETTI_COLORS.length]);
+  confettiCol[i * 3] = col.r; confettiCol[i * 3 + 1] = col.g; confettiCol[i * 3 + 2] = col.b;
+}
+confettiGeo.setAttribute('position', new THREE.BufferAttribute(confettiPos, 3));
+confettiGeo.setAttribute('color', new THREE.BufferAttribute(confettiCol, 3));
+const confetti = new THREE.Points(confettiGeo, new THREE.PointsMaterial({
+  size: 0.22, map: DOT_TEX, transparent: true, vertexColors: true,
+  blending: THREE.AdditiveBlending, depthWrite: false, sizeAttenuation: true,
+}));
+confetti.visible = false;
+scene.add(confetti);
+let confettiOrigin = new THREE.Vector3();
+
+/* ── acid death splash ── */
+const SPLAT_COUNT = 36;
+const splatGeo = new THREE.BufferGeometry();
+const splatPos = new Float32Array(SPLAT_COUNT * 3);
+const splatVel = [];
+for (let i = 0; i < SPLAT_COUNT; i++) {
+  splatPos[i * 3] = splatPos[i * 3 + 1] = splatPos[i * 3 + 2] = 0;
+  splatVel.push(new THREE.Vector3(
+    (Math.random() - 0.5) * 6,
+    Math.random() * 4.5 + 1.5,
+    (Math.random() - 0.5) * 6
+  ));
+}
+splatGeo.setAttribute('position', new THREE.BufferAttribute(splatPos, 3));
+const splat = new THREE.Points(splatGeo, new THREE.PointsMaterial({
+  size: 0.16, map: DOT_TEX, transparent: true, color: 0x9aff4d,
+  blending: THREE.AdditiveBlending, depthWrite: false, sizeAttenuation: true,
+}));
+splat.visible = false;
+scene.add(splat);
+const deathPos = new THREE.Vector3();
+
+/* ── death state ── */
+const deathFlashEl = document.getElementById('deathFlash');
+const SPAWN_POS = new THREE.Vector3(4, 1.5 + 0.75, -8);
+const DEATH_GONE_END = 0.7; // squash+sink, then vanish, then hand off to the fall-in
+let dying   = false;
+let dyingAt = 0;
+
+/* ── fall-in: used both at game start and after every respawn ── */
+const FALL_START_Y = 26;
+let gameStarted  = false;
+let falling      = false;
+let fallVelY     = 0;
+let fallLanded   = false;
+let fallLandAt   = 0;
+
+// cartoon speed lines trailing above the blob as it falls
+const FALL_LINE_COUNT = 6;
+const fallLineMat = new THREE.MeshBasicMaterial({
+  color: 0xffffff, transparent: true, opacity: 0.55,
+  blending: THREE.AdditiveBlending, depthWrite: false,
+});
+const fallLineGeo = new THREE.CylinderGeometry(0.025, 0.008, 1, 5);
+fallLineGeo.translate(0, 0.5, 0); // pivot at the bottom so scale.y stretches upward
+const fallLines = [];
+for (let i = 0; i < FALL_LINE_COUNT; i++) {
+  const mesh = new THREE.Mesh(fallLineGeo, fallLineMat);
+  mesh.visible = false;
+  scene.add(mesh);
+  fallLines.push({
+    mesh,
+    angle:  (i / FALL_LINE_COUNT) * Math.PI * 2 + Math.random() * 0.4,
+    radius: 0.55 + Math.random() * 0.35,
+    phase:  Math.random() * 10,
+  });
+}
+function updateFallLines(center, speed, visible, time) {
+  const len = THREE.MathUtils.clamp(speed * 0.09, 0.8, 4.5);
+  fallLines.forEach(l => {
+    l.mesh.visible = visible;
+    if (!visible) return;
+    l.mesh.position.set(
+      center.x + Math.cos(l.angle) * l.radius,
+      center.y + 0.7,
+      center.z + Math.sin(l.angle) * l.radius
+    );
+    l.mesh.scale.y = len * (0.75 + 0.25 * Math.sin(time * 14 + l.phase));
+  });
+}
+
+let fallTarget = SPAWN_POS;
+function beginFall(target = SPAWN_POS, startY = FALL_START_Y) {
+  falling    = true;
+  fallVelY   = 0;
+  fallLanded = false;
+  fallTarget = target;
+  blob.visible = true;
+  blob.rotation.set(0, 0, 0);
+  blob.scale.set(1, 1, 1);
+  blob.position.set(target.x, startY, target.z);
+}
+
+/* ── walk-home cutscene state ── */
+const winMsgEl  = document.getElementById('winMsg');
+const homeMsgEl = document.getElementById('homeMsg');
+const walkStart = new THREE.Vector3();
+const camPos    = new THREE.Vector3();
+const camLook   = new THREE.Vector3();
+let camInit      = false;
+let catWagSpeed  = 3;
+let winMsgFaded  = false;
+let homeShown    = false;
+
+function smooth01(a, b, x) {
+  const k = THREE.MathUtils.clamp((x - a) / (b - a), 0, 1);
+  return k * k * (3 - 2 * k);
+}
+function faceTowards(dx, dz) {
+  if (dx * dx + dz * dz > 1e-6) blob.rotation.y = Math.atan2(dx, dz) + Math.PI;
+}
+/* first-person view from the blob's own eyes, looking the way it's facing */
+function firstPersonView(pos, ry, pitchOffset) {
+  const fwd = new THREE.Vector3(-Math.sin(ry), 0, -Math.cos(ry));
+  const eye = pos.clone().add(new THREE.Vector3(0, 0.22, 0)).addScaledVector(fwd, 0.65);
+  const lookDir = fwd.clone();
+  lookDir.y += pitchOffset;
+  const look = eye.clone().addScaledVector(lookDir.normalize(), 5);
+  return { eye, look };
+}
+
+/* ── opening cutscene: the blob gets swept out of the house by a whirlwind,
+   ending on a close-up of the cat's sad face ── */
+const hudEl = document.getElementById('hud');
+
+const whirlwindMatA = new THREE.MeshBasicMaterial({
+  color: 0xdfe6e8, transparent: true, opacity: 0,
+  blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide,
+});
+const whirlwindA = new THREE.Mesh(new THREE.ConeGeometry(1.3, 3.6, 16, 1, true), whirlwindMatA);
+whirlwindA.visible = false;
+scene.add(whirlwindA);
+
+const whirlwindMatB = new THREE.MeshBasicMaterial({
+  color: 0xffffff, transparent: true, opacity: 0,
+  blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide,
+});
+const whirlwindB = new THREE.Mesh(new THREE.ConeGeometry(0.85, 3.0, 12, 1, true), whirlwindMatB);
+whirlwindB.visible = false;
+scene.add(whirlwindB);
+
+const DEBRIS_COUNT  = 40;
+const debrisGeo     = new THREE.BufferGeometry();
+const debrisPos     = new Float32Array(DEBRIS_COUNT * 3);
+const debrisAngle   = new Float32Array(DEBRIS_COUNT);
+const debrisRadius  = new Float32Array(DEBRIS_COUNT);
+const debrisHeight  = new Float32Array(DEBRIS_COUNT);
+for (let i = 0; i < DEBRIS_COUNT; i++) {
+  debrisAngle[i]  = Math.random() * Math.PI * 2;
+  debrisRadius[i] = 0.5 + Math.random() * 1.0;
+  debrisHeight[i] = Math.random() * 3.4;
+}
+debrisGeo.setAttribute('position', new THREE.BufferAttribute(debrisPos, 3));
+const debris = new THREE.Points(debrisGeo, new THREE.PointsMaterial({
+  size: 0.07, map: DOT_TEX, color: 0x8a7452, transparent: true, opacity: 0,
+  depthWrite: false, sizeAttenuation: true,
+}));
+debris.visible = false;
+scene.add(debris);
+
+function updateWhirlwind(center, dt2, spinSpeed) {
+  const dp = debrisGeo.attributes.position.array;
+  for (let i = 0; i < DEBRIS_COUNT; i++) {
+    debrisAngle[i]  += spinSpeed * dt2;
+    debrisHeight[i] += 1.1 * dt2;
+    if (debrisHeight[i] > 3.4) debrisHeight[i] -= 3.4;
+    dp[i * 3]     = center.x + Math.cos(debrisAngle[i]) * debrisRadius[i];
+    dp[i * 3 + 1] = center.y + debrisHeight[i];
+    dp[i * 3 + 2] = center.z + Math.sin(debrisAngle[i]) * debrisRadius[i];
+  }
+  debrisGeo.attributes.position.needsUpdate = true;
+  whirlwindA.position.set(center.x, center.y + 1.2, center.z);
+  whirlwindA.rotation.y += spinSpeed * 0.5 * dt2;
+  whirlwindB.position.set(center.x, center.y + 1.0, center.z);
+  whirlwindB.rotation.y -= spinSpeed * 0.7 * dt2;
+}
+
+let introStartT = 0;
+let introActive = false; // starts once the player clicks "Click to play"
+let catCutDone    = false;
+const CAT_FACE_POS = new THREE.Vector3(CAT_POS.x, CAT_POS.y + 0.6, CAT_POS.z + 0.47);
+
+const INTRO_CALM_END  = 1.3;
+const INTRO_WIND_END  = 2.2;
+const INTRO_SWEPT_END = 3.6;
+const INTRO_GONE_END  = 4.0;
+const INTRO_SAD_END   = 6.6;
+
+const introCamPos  = new THREE.Vector3();
+const introCamLook = new THREE.Vector3();
+let introCamInit = false;
+
+function runIntro(introT, introDt) {
+  const e = introT - introStartT;
+  let desiredCamPos, desiredLook, camLerp = 0.08;
+
+  if (e < INTRO_CALM_END) {
+    blob.position.copy(HOME_INSIDE);
+    blob.rotation.x = 0;
+    faceTowards(CAT_POS.x - HOME_INSIDE.x, CAT_POS.z - HOME_INSIDE.z);
+    const br = 1 + Math.sin(introT * 2) * 0.03;
+    blob.scale.set(1 / Math.sqrt(br), br, 1 / Math.sqrt(br));
+
+    desiredCamPos = new THREE.Vector3(HOME_INSIDE.x + 1.8, HOME_INSIDE.y + 0.9, (HOME_INSIDE.z + CAT_POS.z) / 2);
+    desiredLook   = new THREE.Vector3((HOME_INSIDE.x + CAT_POS.x) / 2, HOME_INSIDE.y - 0.1, (HOME_INSIDE.z + CAT_POS.z) / 2);
+  } else if (e < INTRO_WIND_END) {
+    const k = smooth01(INTRO_CALM_END, INTRO_WIND_END, e);
+    blob.position.copy(HOME_INSIDE);
+    blob.position.x += Math.sin(introT * 22) * 0.05 * k;
+    blob.rotation.z = Math.sin(introT * 18) * 0.15 * k;
+    blob.scale.set(1, 1, 1);
+
+    whirlwindA.visible = whirlwindB.visible = debris.visible = true;
+    whirlwindMatA.opacity = 0.28 * k;
+    whirlwindMatB.opacity = 0.18 * k;
+    debris.material.opacity = 0.8 * k;
+    updateWhirlwind(blob.position, introDt, 6);
+
+    desiredCamPos = new THREE.Vector3(HOME_INSIDE.x + 1.7, HOME_INSIDE.y + 1.3, HOME_INSIDE.z + 1.4);
+    desiredLook   = blob.position.clone().add(new THREE.Vector3(0, 0.4, 0));
+    camLerp = 0.15;
+  } else if (e < INTRO_SWEPT_END) {
+    const k = smooth01(INTRO_WIND_END, INTRO_SWEPT_END, e);
+    const y = THREE.MathUtils.lerp(HOME_INSIDE.y, 90, k * k);
+    blob.position.set(HOME_INSIDE.x, y, HOME_INSIDE.z);
+    blob.rotation.y += 26 * introDt;
+    blob.rotation.z = 0;
+    const stretch = THREE.MathUtils.lerp(1, 2.0, k);
+    blob.scale.set(0.9 / Math.sqrt(stretch), stretch, 0.9 / Math.sqrt(stretch));
+
+    whirlwindA.visible = whirlwindB.visible = debris.visible = true;
+    const fade = 1 - smooth01(0.7, 1, k);
+    whirlwindMatA.opacity = 0.28 * fade;
+    whirlwindMatB.opacity = 0.18 * fade;
+    debris.material.opacity = 0.8 * fade;
+    updateWhirlwind(blob.position, introDt, 10);
+
+    desiredCamPos = new THREE.Vector3(
+      HOME_INSIDE.x + THREE.MathUtils.lerp(1.7, 5, k),
+      THREE.MathUtils.lerp(HOME_INSIDE.y + 1.3, HOME_INSIDE.y + 6, k),
+      HOME_INSIDE.z + THREE.MathUtils.lerp(1.4, 5, k)
+    );
+    desiredLook = blob.position.clone();
+    camLerp = 0.1;
+  } else if (e < INTRO_GONE_END) {
+    blob.visible = false;
+    whirlwindA.visible = whirlwindB.visible = debris.visible = false;
+
+    desiredCamPos = new THREE.Vector3(HOME_INSIDE.x + 5, HOME_INSIDE.y + 6, HOME_INSIDE.z + 5);
+    desiredLook   = new THREE.Vector3(HOME_INSIDE.x, HOME_INSIDE.y + 60, HOME_INSIDE.z);
+    camLerp = 0.05;
+  } else if (e < INTRO_SAD_END) {
+    if (!catCutDone) {
+      catCutDone = true;
+      introCamPos.set(CAT_FACE_POS.x, CAT_FACE_POS.y + 0.15, CAT_FACE_POS.z + 0.5);
+      introCamLook.copy(CAT_FACE_POS);
+    }
+    const k = smooth01(INTRO_GONE_END, INTRO_GONE_END + 0.4, e);
+    updateCatEars(k);
+    updateCatTail(introT, 3, k);
+    const tearK = smooth01(INTRO_GONE_END + 0.3, INTRO_GONE_END + 1.8, e);
+    catTear.visible = tearK > 0 && tearK < 1;
+    catTear.position.y = 0.57 - tearK * 0.15;
+    catTear.material.opacity = 0.9 * (1 - Math.max(0, tearK - 0.75) / 0.25);
+
+    desiredCamPos = new THREE.Vector3(CAT_FACE_POS.x, CAT_FACE_POS.y + 0.15, CAT_FACE_POS.z + 0.5);
+    desiredLook   = CAT_FACE_POS;
+    camLerp = 0.06;
+  } else {
+    // intro finished — go straight into the fall, no second click needed
+    introActive = false;
+    updateCatEars(0);
+    updateCatTail(introT, 3, 0);
+    catTear.visible = false;
+    whirlwindA.visible = whirlwindB.visible = debris.visible = false;
+    hudEl.style.display = 'block';
+    beginFall();
+    return;
+  }
+
+  introCamPos.lerp(desiredCamPos, introCamInit ? camLerp : 1);
+  introCamLook.lerp(desiredLook, introCamInit ? camLerp : 1);
+  introCamInit = true;
+  camera.position.copy(introCamPos);
+  camera.lookAt(introCamLook);
+}
+
+/* ── ambient music (procedurally synthesized — no audio file needed) ── */
+const musicBtn = document.getElementById('musicBtn');
+let audioCtx        = null;
+let musicMasterGain  = null;
+let musicStarted     = false;
+let musicMuted       = false;
+
+function startAmbientMusic() {
+  if (musicStarted) return;
+  musicStarted = true;
+  audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+
+  musicMasterGain = audioCtx.createGain();
+  musicMasterGain.gain.value = 0.22;
+  musicMasterGain.connect(audioCtx.destination);
+
+  // a gentle feedback delay stands in for reverb, giving the pad some space
+  const delay = audioCtx.createDelay(2.0);
+  delay.delayTime.value = 0.55;
+  const feedback = audioCtx.createGain();
+  feedback.gain.value = 0.32;
+  const delayFilter = audioCtx.createBiquadFilter();
+  delayFilter.type = 'lowpass';
+  delayFilter.frequency.value = 1800;
+  delay.connect(delayFilter);
+  delayFilter.connect(feedback);
+  feedback.connect(delay);
+  delay.connect(musicMasterGain);
+
+  const dry = audioCtx.createGain();
+  dry.gain.value = 0.7;
+  dry.connect(musicMasterGain);
+  dry.connect(delay);
+
+  // a slow-breathing pad chord (C2 G2 C3 E3 G3), each voice drifting independently
+  const notes = [65.41, 98.0, 130.81, 164.81, 196.0];
+  notes.forEach((freq, i) => {
+    const osc = audioCtx.createOscillator();
+    osc.type = i % 2 === 0 ? 'sine' : 'triangle';
+    osc.frequency.value = freq;
+
+    const filt = audioCtx.createBiquadFilter();
+    filt.type = 'lowpass';
+    filt.frequency.value = 700 + i * 150;
+
+    const amp = 0.05 + (i === 2 ? 0.02 : 0);
+    const g = audioCtx.createGain();
+    g.gain.value = amp;
+
+    osc.connect(filt);
+    filt.connect(g);
+    g.connect(dry);
+    osc.start();
+
+    // slow breathing swell, unique period per voice so they drift out of phase
+    const lfo = audioCtx.createOscillator();
+    lfo.frequency.value = 1 / (9 + i * 2.3);
+    const lfoGain = audioCtx.createGain();
+    lfoGain.gain.value = amp;
+    lfo.connect(lfoGain);
+    lfoGain.connect(g.gain);
+    lfo.start();
+
+    // faint detune drift for a chorus-like shimmer
+    const detuneLfo = audioCtx.createOscillator();
+    detuneLfo.frequency.value = 0.04 + Math.random() * 0.05;
+    const detuneGain = audioCtx.createGain();
+    detuneGain.gain.value = 5;
+    detuneLfo.connect(detuneGain);
+    detuneGain.connect(osc.detune);
+    detuneLfo.start();
+  });
+
+  // occasional high, soft twinkle notes for a little magic
+  const twinkleScale = [523.25, 587.33, 659.25, 783.99, 880.0, 987.77];
+  function twinkle() {
+    if (!musicMuted) {
+      const freq = twinkleScale[Math.floor(Math.random() * twinkleScale.length)];
+      const osc = audioCtx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.value = freq;
+      const g = audioCtx.createGain();
+      g.gain.value = 0;
+      osc.connect(g);
+      g.connect(dry);
+      const now = audioCtx.currentTime;
+      g.gain.linearRampToValueAtTime(0.05, now + 1.2);
+      g.gain.linearRampToValueAtTime(0, now + 4.5);
+      osc.start(now);
+      osc.stop(now + 5);
+    }
+    setTimeout(twinkle, 3000 + Math.random() * 5000);
+  }
+  setTimeout(twinkle, 2500);
+}
+
+function toggleMusicMute() {
+  if (!musicStarted) { startAmbientMusic(); return; }
+  musicMuted = !musicMuted;
+  musicMasterGain.gain.linearRampToValueAtTime(musicMuted ? 0 : 0.22, audioCtx.currentTime + 0.4);
+  musicBtn.textContent = musicMuted ? '🔇' : '🔊';
+}
+musicBtn.addEventListener('click', e => {
+  e.stopPropagation();
+  toggleMusicMute();
+});
+
+/* ── pointer lock / mouse look ── */
+const overlay = document.getElementById('overlay');
+let camYaw   = Math.PI; // start facing "forward" (toward -Z)
+let camPitch = 0.35;
+const CAM_DIST   = 10;
+const MOUSE_SENS = 0.002;
+
+function requestLock() {
+  renderer.domElement.requestPointerLock();
+  startAmbientMusic();
+  if (!gameStarted) {
+    gameStarted = true;
+    introStartT = performance.now() / 1000;
+    introActive = true;
+  }
+}
+renderer.domElement.addEventListener('click', requestLock);
+overlay.addEventListener('click', requestLock);
+
+document.addEventListener('pointerlockchange', () => {
+  overlay.style.display = document.pointerLockElement === renderer.domElement ? 'none' : 'flex';
+});
+
+document.addEventListener('mousemove', e => {
+  if (document.pointerLockElement !== renderer.domElement) return;
+  camYaw   -= e.movementX * MOUSE_SENS;
+  camPitch += e.movementY * MOUSE_SENS;
+  camPitch  = Math.max(-0.15, Math.min(1.3, camPitch));
+});
+
+/* ── input ── */
+const keys = new Set();
+window.addEventListener('keydown', e => { keys.add(e.code); e.preventDefault(); });
+window.addEventListener('keyup',   e => keys.delete(e.code));
+
+/* ── physics ── */
+const BLOB_R  = 0.75;
+const SPEED   = 7;
+const GRAVITY = -22;
+const JUMP    = 11;
+
+let velY     = 0;
+let onGround = true;
+
+/* ── tiny landing bounce (jumping or falling in) ── */
+const BOUNCE_DUR    = 0.14;
+const BOUNCE_AMOUNT = 0.05; // really small
+let bounceAt = -999;
+function landingBounceOffset(time) {
+  const e = time - bounceAt;
+  if (e < 0 || e >= BOUNCE_DUR) return 0;
+  return Math.sin((e / BOUNCE_DUR) * Math.PI) * BOUNCE_AMOUNT;
+}
+
+/* ── cheat code: type 1234 to skip to the platform right before the finish ── */
+let cheatBuffer = '';
+window.addEventListener('keydown', e => {
+  if (e.key < '0' || e.key > '9') return;
+  cheatBuffer = (cheatBuffer + e.key).slice(-4);
+  if (cheatBuffer === '1234') {
+    cheatBuffer = '';
+    const [cx, cy, cz] = platformDefs[platformDefs.length - 2];
+    blob.position.set(cx, cy + BLOB_R, cz);
+    blob.rotation.x = 0;
+    velY = 0;
+    onGround = true;
+  }
+});
+
+/* ── ZOING! cheat: type it to launch the blob into space, then it falls back ── */
+const zoingText = document.getElementById('zoingText');
+let zoinging = false;
+let zoingAt  = 0;
+const zoingLaunchPos = new THREE.Vector3();
+
+function beginZoing() {
+  if (!gameStarted || introActive || falling || dying || won || zoinging) return;
+  zoinging = true;
+  zoingAt  = performance.now() / 1000;
+  zoingLaunchPos.copy(blob.position);
+  velY = 0;
+  zoingText.classList.add('show');
+  setTimeout(() => zoingText.classList.remove('show'), 900);
+}
+
+let zoingBuffer = '';
+window.addEventListener('keydown', e => {
+  const k = e.key.toLowerCase();
+  if (k.length !== 1 || k < 'a' || k > 'z') return;
+  zoingBuffer = (zoingBuffer + k).slice(-5);
+  if (zoingBuffer === 'zoing') {
+    zoingBuffer = '';
+    beginZoing();
+  }
+});
+
+/* ── resize ── */
+window.addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+  composer.setSize(innerWidth, innerHeight);
+  bloomPass.setSize(innerWidth, innerHeight);
+});
+
+/* ── main loop ── */
+let prevTime = performance.now();
+
+function loop() {
+  requestAnimationFrame(loop);
+
+  const now = performance.now();
+  const dt  = Math.min((now - prevTime) / 1000, 0.05);
+  prevTime  = now;
+  const t   = now / 1000;
+
+  /* opening cutscene: whirlwind sweeps the blob away, ends on the cat's sad face */
+  if (introActive) {
+    runIntro(t, dt);
+    return composer.render();
+  }
+
+  /* waiting for the player to click "Click to play" — a calm static shot at home */
+  if (!gameStarted) {
+    blob.position.copy(HOME_INSIDE);
+    blob.rotation.x = 0;
+    faceTowards(CAT_POS.x - HOME_INSIDE.x, CAT_POS.z - HOME_INSIDE.z);
+    const br = 1 + Math.sin(t * 2) * 0.03;
+    blob.scale.set(1 / Math.sqrt(br), br, 1 / Math.sqrt(br));
+
+    camera.position.set(HOME_INSIDE.x + 1.8, HOME_INSIDE.y + 0.9, (HOME_INSIDE.z + CAT_POS.z) / 2);
+    camera.lookAt((HOME_INSIDE.x + CAT_POS.x) / 2, HOME_INSIDE.y - 0.1, (HOME_INSIDE.z + CAT_POS.z) / 2);
+    return composer.render();
+  }
+
+  /* falling in from the sky — plays at game start and after every respawn */
+  if (falling) {
+    if (!fallLanded) {
+      fallVelY += GRAVITY * dt;
+      blob.position.y += fallVelY * dt;
+      const s = THREE.MathUtils.clamp(1 + fallVelY * 0.018, 0.55, 1);
+      blob.scale.set(1 / Math.sqrt(s), 2 - s, 1 / Math.sqrt(s));
+
+      // speed lines trailing above the blob, indicating the fall
+      updateFallLines(blob.position, Math.abs(fallVelY), true, t);
+
+      if (blob.position.y <= fallTarget.y) {
+        blob.position.y = fallTarget.y;
+        fallLanded = true;
+        fallLandAt = t;
+        bounceAt = t;
+        updateFallLines(blob.position, 0, false, t);
+      }
+    } else {
+      // impact squash easing back to normal, plus the same tiny bounce as a jump landing
+      const k = smooth01(0, 0.3, t - fallLandAt);
+      const squashXZ = THREE.MathUtils.lerp(1.55, 1, k);
+      const squashY  = THREE.MathUtils.lerp(0.38, 1, k);
+      blob.scale.set(squashXZ, squashY, squashXZ);
+      blob.position.y = fallTarget.y + landingBounceOffset(t);
+      if (k >= 1) {
+        falling = false;
+        blob.scale.set(1, 1, 1);
+        velY = 0;
+        onGround = true;
+      }
+    }
+
+    const cosPF = Math.cos(camPitch);
+    camera.position.set(
+      blob.position.x + Math.sin(camYaw) * cosPF * CAM_DIST,
+      blob.position.y + Math.sin(camPitch) * CAM_DIST,
+      blob.position.z + Math.cos(camYaw) * cosPF * CAM_DIST
+    );
+    camera.lookAt(blob.position.x, blob.position.y + 0.5, blob.position.z);
+    return composer.render();
+  }
+
+  /* ZOING! launched into space, then falls back to where it took off */
+  if (zoinging) {
+    const e = t - zoingAt;
+    const T_ANTICIPATE = 0.18;
+    const T_LAUNCH_END  = 1.0;
+    const T_GONE_END    = 1.5;
+
+    if (e < T_ANTICIPATE) {
+      // cartoon anticipation squash
+      const k = smooth01(0, T_ANTICIPATE, e);
+      blob.position.copy(zoingLaunchPos);
+      blob.scale.set(1 + k * 0.7, Math.max(0.2, 1 - k * 0.75), 1 + k * 0.7);
+    } else if (e < T_LAUNCH_END) {
+      // snap into a stretched rocket and blast off, shrinking into the distance
+      const k = smooth01(T_ANTICIPATE, T_LAUNCH_END, e);
+      const y = zoingLaunchPos.y + THREE.MathUtils.lerp(0, 70, k * k * k);
+      blob.position.set(zoingLaunchPos.x, y, zoingLaunchPos.z);
+      blob.rotation.y += 30 * dt;
+      const stretch = THREE.MathUtils.lerp(0.35, 2.4, smooth01(0, 0.3, k));
+      const shrink  = THREE.MathUtils.lerp(1, 0.15, k);
+      blob.scale.set(shrink / Math.sqrt(stretch), shrink * stretch, shrink / Math.sqrt(stretch));
+      updateFallLines(blob.position, 40 + k * 60, true, t);
+    } else if (e < T_GONE_END) {
+      // gone — comedic beat before it falls back
+      blob.visible = false;
+      updateFallLines(blob.position, 0, false, t);
+    } else {
+      zoinging = false;
+      beginFall(zoingLaunchPos, zoingLaunchPos.y + 55);
+      return composer.render();
+    }
+
+    const cosPZ = Math.cos(camPitch);
+    camera.position.set(
+      blob.position.x + Math.sin(camYaw) * cosPZ * CAM_DIST,
+      blob.position.y + Math.sin(camPitch) * CAM_DIST,
+      blob.position.z + Math.cos(camYaw) * cosPZ * CAM_DIST
+    );
+    camera.lookAt(blob.position.x, blob.position.y + 0.5, blob.position.z);
+    return composer.render();
+  }
+
+  /* death animation: melt into the acid, then respawn */
+  if (dying) {
+    const e = t - dyingAt;
+
+    if (e < 0.35) {
+      // rapid squash and sink, with a bright flash
+      const k = smooth01(0, 0.35, e);
+      blob.visible = true;
+      blob.position.set(deathPos.x, deathPos.y - k * 0.5, deathPos.z);
+      blob.scale.set(1 + k * 0.9, Math.max(0.06, 1 - k * 0.94), 1 + k * 0.9);
+      blob.material.emissive.setHex(0x9aff4d);
+      blob.material.emissiveIntensity = 0.15 + k * 1.2;
+      deathFlashEl.style.opacity = String(k);
+    } else if (e < DEATH_GONE_END) {
+      // gone — a brief beat before falling back in
+      blob.visible = false;
+      deathFlashEl.style.opacity = String(1 - smooth01(0.35, DEATH_GONE_END, e));
+    } else {
+      dying = false;
+      blob.material.emissive.setHex(0x0033aa);
+      blob.material.emissiveIntensity = 0.12;
+      splat.visible = false;
+      deathFlashEl.style.opacity = '0';
+      beginFall();
+    }
+
+    // acid splash particles
+    if (splat.visible) {
+      const sp = splatGeo.attributes.position.array;
+      for (let i = 0; i < SPLAT_COUNT; i++) {
+        const v = splatVel[i];
+        v.y += GRAVITY * 0.5 * dt;
+        sp[i * 3]     += v.x * dt;
+        sp[i * 3 + 1] += v.y * dt;
+        sp[i * 3 + 2] += v.z * dt;
+      }
+      splatGeo.attributes.position.needsUpdate = true;
+      splat.material.opacity = Math.max(0, 1 - e / 0.8);
+    }
+
+    return composer.render();
+  }
+
+  /* camera-relative movement */
+  const forward = new THREE.Vector3(-Math.sin(camYaw), 0, -Math.cos(camYaw));
+  const right   = new THREE.Vector3( Math.cos(camYaw), 0, -Math.sin(camYaw));
+
+  const move = new THREE.Vector3();
+  if (keys.has('KeyW') || keys.has('ArrowUp'))    move.addScaledVector(forward,  1);
+  if (keys.has('KeyS') || keys.has('ArrowDown'))  move.addScaledVector(forward, -1);
+  if (keys.has('KeyA') || keys.has('ArrowLeft'))  move.addScaledVector(right,   -1);
+  if (keys.has('KeyD') || keys.has('ArrowRight')) move.addScaledVector(right,    1);
+
+  if (move.lengthSq() > 0) {
+    move.normalize().multiplyScalar(SPEED * dt);
+    blob.position.x += move.x;
+    blob.position.z += move.z;
+    blob.rotation.y = Math.atan2(move.x, move.z) + Math.PI;
+  }
+
+  /* jump & gravity */
+  if (keys.has('Space') && onGround) {
+    velY = JUMP;
+    onGround = false;
+  }
+  velY += GRAVITY * dt;
+  blob.position.y += velY * dt;
+
+  onGround = false;
+
+  /* fell into the acid — play a death animation before respawning */
+  if (!dying && !won && blob.position.y <= BLOB_R) {
+    dying   = true;
+    dyingAt = t;
+    velY = 0;
+    deathPos.copy(blob.position);
+    splat.visible = true;
+    splat.position.copy(deathPos);
+    splat.material.opacity = 1;
+    const sp0 = splatGeo.attributes.position.array;
+    sp0.fill(0);
+    splatGeo.attributes.position.needsUpdate = true;
+    splatVel.forEach(v => v.set((Math.random() - 0.5) * 6, Math.random() * 4.5 + 1.5, (Math.random() - 0.5) * 6));
+  }
+
+  /* platform collision — land on top only (falling down onto surface) */
+  if (!onGround && velY <= 0) {
+    for (let pi = 0; pi < platforms.length; pi++) {
+      const p = platforms[pi];
+      const bottom = blob.position.y - BLOB_R;
+      if (
+        Math.abs(blob.position.x - p.cx) < p.hw + 0.4 &&
+        Math.abs(blob.position.z - p.cz) < p.hd + 0.4 &&
+        bottom <= p.cy + 0.15 &&
+        bottom >= p.cy - 0.6
+      ) {
+        if (velY < -1.5) bounceAt = t; // only a real landing impact, not resting-frame noise
+        blob.position.y = p.cy + BLOB_R;
+        velY = 0;
+        onGround = true;
+        if (pi === platforms.length - 1 && !won) {
+          won   = true;
+          wonAt = t;
+          crown.visible = true;
+          winMsgEl.style.display = 'flex';
+          winMsgEl.style.opacity = '1';
+          confetti.visible = true;
+          confettiOrigin.set(blob.position.x, blob.position.y + 1, blob.position.z);
+          confettiGeo.attributes.position.array.fill(0);
+          confettiGeo.attributes.position.needsUpdate = true;
+          walkStart.copy(blob.position);
+          camInit     = false;
+          winMsgFaded = false;
+          homeShown   = false;
+        }
+        break;
+      }
+    }
+  }
+
+  /* squash & stretch */
+  if (!onGround) {
+    const s = 1 + velY * 0.025;
+    blob.scale.set(
+      1 / Math.sqrt(Math.abs(s)),
+      Math.max(0.6, Math.min(1.6, s)),
+      1 / Math.sqrt(Math.abs(s))
+    );
+  } else if (move.lengthSq() > 0) {
+    const bob = 1 + Math.sin(t * 12) * 0.06;
+    blob.scale.set(1 / Math.sqrt(bob), bob, 1 / Math.sqrt(bob));
+  } else {
+    /* idle breathe */
+    const br = 1 + Math.sin(t * 2) * 0.03;
+    blob.scale.set(1 / Math.sqrt(br), br, 1 / Math.sqrt(br));
+  }
+
+  /* victory cutscene: crown → spin → walk home → pet the cat */
+  if (won) {
+    velY = 0;
+    const e = t - wonAt;
+
+    // crown drops from y=4 to y=0.88 over 0.9s with a little bounce, then spins gently
+    const crownTargetY = 0.88;
+    if (e < 0.9) {
+      crown.position.y = THREE.MathUtils.lerp(4, crownTargetY, e / 0.9);
+    } else {
+      crown.position.y = crownTargetY + Math.abs(Math.sin(e * 4)) * 0.06 * Math.exp(-(e - 0.9) * 2);
+    }
+    crown.rotation.y = t * 1.5;
+
+    /* confetti burst */
+    const cPos = confettiGeo.attributes.position.array;
+    for (let i = 0; i < CONFETTI_COUNT; i++) {
+      const v = confettiVel[i];
+      v.y += GRAVITY * 0.3 * dt;
+      cPos[i * 3]     += v.x * dt;
+      cPos[i * 3 + 1] += v.y * dt;
+      cPos[i * 3 + 2] += v.z * dt;
+    }
+    confettiGeo.attributes.position.needsUpdate = true;
+    confetti.position.copy(confettiOrigin);
+    confetti.material.opacity = Math.max(0, 1 - e / 3);
+
+    const T_SPIN_END = 2.1;   // celebratory spin on the finish platform
+    const T_DOOR      = 5.4;  // arrive at the front door
+    const T_CAT        = 7.7;  // arrive next to the cat
+    const T_PET_END    = 11.7; // done petting, settle in
+
+    let desiredCamPos, desiredLook;
+
+    // first-person from the blob's own eyes for the walk home + petting; third-person otherwise
+    const firstPerson = e >= T_SPIN_END && e < T_PET_END;
+    blob.visible = !firstPerson;
+
+    if (e < T_SPIN_END) {
+      /* happy spin in place */
+      blob.position.copy(walkStart);
+      blob.rotation.x = 0;
+      if (e > 0.9) blob.rotation.y += 2.6 * dt;
+      const br = 1 + Math.sin(t * 3) * 0.05;
+      blob.scale.set(1 / Math.sqrt(br), br, 1 / Math.sqrt(br));
+
+      const cosP = Math.cos(camPitch);
+      desiredCamPos = new THREE.Vector3(
+        blob.position.x + Math.sin(camYaw) * cosP * CAM_DIST,
+        blob.position.y + Math.sin(camPitch) * CAM_DIST,
+        blob.position.z + Math.cos(camYaw) * cosP * CAM_DIST
+      );
+      desiredLook = new THREE.Vector3(blob.position.x, blob.position.y + 0.5, blob.position.z);
+    } else if (e < T_DOOR) {
+      /* walk from the finish platform to the front door */
+      const k = smooth01(T_SPIN_END, T_DOOR, e);
+      blob.position.lerpVectors(walkStart, HOME_DOOR, k);
+      blob.position.y += Math.abs(Math.sin(t * 9)) * 0.06;
+      blob.rotation.x = 0;
+      faceTowards(HOME_DOOR.x - walkStart.x, HOME_DOOR.z - walkStart.z);
+      const bob = 1 + Math.sin(t * 9) * 0.09;
+      blob.scale.set(1 / Math.sqrt(bob), bob, 1 / Math.sqrt(bob));
+
+      // the door swings open as the blob reaches for it, fully open by the time it arrives
+      doorPivot.rotation.y = smooth01(0.5, 1.0, k) * (Math.PI / 2);
+
+      if (!winMsgFaded) { winMsgFaded = true; winMsgEl.style.opacity = '0'; }
+      const fpDoor = firstPersonView(blob.position, blob.rotation.y, 0);
+      desiredCamPos = fpDoor.eye;
+      desiredLook   = fpDoor.look;
+    } else if (e < T_CAT) {
+      /* walk from the door to the cat */
+      const k = smooth01(T_DOOR, T_CAT, e);
+      blob.position.lerpVectors(HOME_DOOR, HOME_INSIDE, k);
+      blob.position.y += Math.abs(Math.sin(t * 9)) * 0.05;
+      blob.rotation.x = 0;
+      faceTowards(HOME_INSIDE.x - HOME_DOOR.x, HOME_INSIDE.z - HOME_DOOR.z);
+      const bob = 1 + Math.sin(t * 9) * 0.08;
+      blob.scale.set(1 / Math.sqrt(bob), bob, 1 / Math.sqrt(bob));
+
+      // door swings shut behind the blob once it's through
+      doorPivot.rotation.y = (1 - smooth01(0, 0.4, k)) * (Math.PI / 2);
+
+      const fpCat = firstPersonView(blob.position, blob.rotation.y, -0.08);
+      desiredCamPos = fpCat.eye;
+      desiredLook   = fpCat.look;
+    } else if (e < T_PET_END) {
+      /* lean down and pet the cat */
+      blob.position.set(HOME_INSIDE.x, HOME_INSIDE.y, HOME_INSIDE.z);
+      faceTowards(CAT_POS.x - HOME_INSIDE.x, CAT_POS.z - HOME_INSIDE.z);
+      const lean = Math.max(0, Math.sin((e - T_CAT) * 3.2));
+      blob.rotation.x = -0.35 * lean;
+      blob.position.y = HOME_INSIDE.y - 0.15 * lean;
+      blob.scale.set(1, 1, 1);
+      catWagSpeed = 9;
+
+      const fpPet = firstPersonView(blob.position, blob.rotation.y, -0.5 * lean - 0.15);
+      desiredCamPos = fpPet.eye;
+      desiredLook   = fpPet.look;
+    } else {
+      /* settled in for the night */
+      blob.position.set(HOME_INSIDE.x, HOME_INSIDE.y, HOME_INSIDE.z);
+      blob.rotation.x = 0;
+      const br = 1 + Math.sin(t * 2) * 0.03;
+      blob.scale.set(1 / Math.sqrt(br), br, 1 / Math.sqrt(br));
+      catWagSpeed = 3;
+
+      if (!homeShown) {
+        homeShown = true;
+        homeMsgEl.style.display = 'block';
+        requestAnimationFrame(() => homeMsgEl.style.opacity = '1');
+      }
+      desiredCamPos = new THREE.Vector3(HOME_INSIDE.x + 2.2, HOME_INSIDE.y + 1.1, HOME_INSIDE.z - 1.6);
+      desiredLook   = new THREE.Vector3((HOME_INSIDE.x + CAT_POS.x) / 2, HOME_INSIDE.y - 0.2, (HOME_INSIDE.z + CAT_POS.z) / 2);
+    }
+
+    /* smooth, framerate-independent cinematic camera follow */
+    const camLerp = camInit ? 1 - Math.pow(0.001, dt) : 1;
+    camPos.lerp(desiredCamPos, camLerp);
+    camLook.lerp(desiredLook, camLerp);
+    camInit = true;
+    camera.position.copy(camPos);
+    camera.lookAt(camLook);
+
+    updateCatTail(t, catWagSpeed);
+    updateHearts(dt, e >= T_CAT && e < T_PET_END, CAT_POS, t);
+    updateFireplace(t);
+
+    // skip normal movement when celebrating
+    return composer.render();
+  }
+
+  /* animate acid */
+  acidMat.uniforms.time.value = t;
+
+  /* flicker the fireplace (visible from the track before you even reach the house) */
+  updateFireplace(t);
+
+  /* drift clouds */
+  clouds.forEach((c, i) => {
+    c.position.x += 0.5 * dt;
+    if (c.position.x > 60) c.position.x = -60;
+  });
+
+  /* drift dust particles upward, wrap around */
+  const dp = dustGeo.attributes.position.array;
+  for (let i = 0; i < DUST_COUNT; i++) {
+    dp[i * 3 + 1] += 0.25 * dt;
+    if (dp[i * 3 + 1] > 22) dp[i * 3 + 1] = 0;
+  }
+  dustGeo.attributes.position.needsUpdate = true;
+
+  /* ground blob contact shadow */
+  const gY = groundYBelow(blob.position.x, blob.position.z);
+  const heightAbove = Math.max(0, blob.position.y - BLOB_R - gY);
+  blobShadow.position.set(blob.position.x, gY + 0.02, blob.position.z);
+  const shadowScale = Math.max(0.25, 1 - heightAbove * 0.12);
+  blobShadow.scale.setScalar(shadowScale);
+  blobShadow.material.opacity = Math.max(0, 1 - heightAbove * 0.15);
+
+  /* tiny landing bounce */
+  blob.position.y += landingBounceOffset(t);
+
+  /* orbit camera around blob */
+  const cosP = Math.cos(camPitch);
+  camera.position.set(
+    blob.position.x + Math.sin(camYaw) * cosP * CAM_DIST,
+    blob.position.y + Math.sin(camPitch) * CAM_DIST,
+    blob.position.z + Math.cos(camYaw) * cosP * CAM_DIST
+  );
+  camera.lookAt(blob.position.x, blob.position.y + 0.5, blob.position.z);
+
+  composer.render();
+}
+
+loop();
+</script>
+</body>
+</html>
